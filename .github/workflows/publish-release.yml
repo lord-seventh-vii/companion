@@ -1,0 +1,66 @@
+name: Publish APK to Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "GitHub Actions run ID containing Companion-Android-APK"
+        required: true
+        type: string
+      tag:
+        description: "Release tag (e.g. v1.38.0-companion.1)"
+        required: true
+        type: string
+      title:
+        description: "Release title"
+        required: false
+        default: "Companion v1 (FOSS Android APK)"
+        type: string
+
+jobs:
+  publish:
+    name: Attach APK to GitHub Release
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Download built APK artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: Companion-Android-APK
+          path: output
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check APK file
+        run: ls -lh output
+
+      - name: Create or update GitHub Release with APK
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+          TITLE: ${{ inputs.title }}
+        run: |
+          APK=$(ls output/*.apk | head -n 1)
+          {
+            echo "Direct download for Android tablets! Tap the **\`.apk\`** file under **Assets** below to download and install."
+            echo ""
+            echo "### First-time setup"
+            echo "1. Install the APK (uses app ID \`app.companion.board\`, so it installs right beside Saber)."
+            echo "2. Open **Settings → Companion AI**."
+            echo "3. Paste your own **Google Gemini API key** (stored encrypted on your device — never logged, backed up, or synced)."
+            echo "4. Tap **Test connection**."
+            echo "5. Write a question in English, Hindi, or Hinglish, draw a **\`?\` (hook + dot)** at the end, and pause 2 seconds."
+            echo ""
+            echo "> **Signing key note:** If this release was built before setting the 4 signing key secrets (\`SIGNING_KEY\`, \`KEY_STORE_PASSWORD\`, \`KEY_PASSWORD\`, \`ALIAS\`), it uses Saber's public fallback test key. See \`COMPANION_README.md\` to add your own fixed signing key before long-term daily use so future updates install smoothly over your existing app."
+            echo ""
+            echo "Forked from [Saber](https://github.com/saber-notes/saber) under **GPL-3.0**."
+          } > release_notes.md
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --draft=false
+          else
+            gh release create "$TAG" "$APK" --title "$TITLE" --notes-file release_notes.md
+          fi
