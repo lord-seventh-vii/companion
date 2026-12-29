@@ -58,9 +58,9 @@ jobs:
             echo "Forked from [Saber](https://github.com/saber-notes/saber) under **GPL-3.0**."
           } > release_notes.md
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$APK" --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes-file release_notes.md --draft=false
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file release_notes.md --draft=false
           else
-            gh release create "$TAG" "$APK" --title "$TITLE" --notes-file release_notes.md
+            gh release create "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file release_notes.md
           fi
