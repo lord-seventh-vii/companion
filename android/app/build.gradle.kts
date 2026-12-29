@@ -29,8 +29,8 @@ android {
 
     defaultConfig {
         // https://flutter.dev/to/review-gradle-config
-        applicationId = "com.adilhanney.saber"
-        // If you change this minSdk, also update patches/pre/remove_proprietary_dependencies.sh.
+        applicationId = "app.companion.board"
+        // Minimum Android 8.0 (API 26) for tablet support and hardware-backed keystore
         minSdk = 26
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

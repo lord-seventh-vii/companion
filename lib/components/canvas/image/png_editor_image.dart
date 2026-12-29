@@ -12,6 +12,7 @@ class PngEditorImage extends EditorImage {
     required super.pageSize,
     super.invertible,
     super.backgroundFit,
+    super.isAiReply,
     required super.onMoveImage,
     required super.onDeleteImage,
     required super.onMiscChange,
@@ -86,6 +87,7 @@ class PngEditorImage extends EditorImage {
       ),
       naturalSize: Size(json['nw'] ?? 0, json['nh'] ?? 0),
       isThumbnail: isThumbnail,
+      isAiReply: json['ai'] == true,
     );
   }
 

@@ -23,6 +23,9 @@ class Stroke {
   bool get isEmpty => points.isEmpty;
   int get length => points.length;
 
+  /// Ordered pen coordinates used by on-device gesture detectors (e.g. "?").
+  List<Offset> get rawOffsets => [for (final p in points) Offset(p.x, p.y)];
+
   int pageIndex;
   HasSize page;
   final ToolId toolId;

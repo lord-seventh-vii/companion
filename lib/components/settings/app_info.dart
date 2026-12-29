@@ -51,7 +51,9 @@ class const AppInfo({super.key}) extends StatelessWidget {
       width: 50,
       height: 50,
     ),
-    applicationLegalese: t.appInfo.licenseNotice(buildYear: buildYear),
+    applicationLegalese:
+        'Companion — FOSS AI handwriting board, forked from Saber.\n\n'
+        '${t.appInfo.licenseNotice(buildYear: buildYear)}',
     children: [
       const SizedBox(height: 10),
       if (!Platform.isIOS && !Platform.isMacOS)

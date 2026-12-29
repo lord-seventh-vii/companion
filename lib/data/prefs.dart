@@ -398,6 +398,40 @@ class Stows {
     volatile: !_isOnMainIsolate,
   );
 
+  // Companion AI handwriting assistant settings.
+  // The API key uses SecureStow (encrypted on-device via flutter_secure_storage)
+  // and is never synced, backed up, or logged.
+  final companionEnabled = PlainStow(
+    'companionEnabled',
+    true,
+    volatile: !_isOnMainIsolate,
+  );
+  final companionProvider = PlainStow(
+    'companionProvider',
+    'gemini',
+    volatile: !_isOnMainIsolate,
+  );
+  final companionModel = PlainStow(
+    'companionModel',
+    'gemini-2.5-flash',
+    volatile: !_isOnMainIsolate,
+  );
+  final companionBaseUrl = PlainStow(
+    'companionBaseUrl',
+    '',
+    volatile: !_isOnMainIsolate,
+  );
+  final companionApiKey = SecureStow(
+    'companionApiKey',
+    '',
+    volatile: !_isOnMainIsolate,
+  );
+  final companionSeenTutorialVersion = PlainStow(
+    'companionSeenTutorialVersion',
+    0,
+    volatile: !_isOnMainIsolate,
+  );
+
   @pragma('vm:platform-const')
   static final isDesktop =
       Platform.isLinux || Platform.isWindows || Platform.isMacOS;

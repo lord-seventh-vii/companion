@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:collapsible/collapsible.dart';
 import 'package:cupertino_ui/cupertino_ui.dart';
@@ -15,6 +16,12 @@ import 'package:logging/logging.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
+import 'package:saber/companion/ai_client.dart';
+import 'package:saber/companion/ai_settings.dart';
+import 'package:saber/companion/question_mark_detector.dart';
+import 'package:saber/companion/reply_placement.dart';
+import 'package:saber/companion/reply_renderer.dart';
+import 'package:saber/companion/tutorial_dialog.dart';
 import 'package:saber/components/canvas/_asset_cache.dart';
 import 'package:saber/components/canvas/_stroke.dart';
 import 'package:saber/components/canvas/canvas.dart';
@@ -180,6 +187,17 @@ class EditorState extends State<Editor> {
   /// If we add customized button bindings, we may have to separate this again.
   var stylusButtonWasPressed = false;
 
+  // Companion AI "?" trigger state
+  static const Duration _companionPauseDuration = Duration(seconds: 2);
+  Timer? _companionPauseTimer;
+  int? _companionPendingPageIndex;
+  final Map<int, List<Stroke>> _companionRecentStrokes = {};
+  final Set<Stroke> _companionHandledDots = {};
+  bool _companionThinking = false;
+  String? _companionErrorMessage;
+  ({int pageIndex, Rect questionRect, Stroke dotStroke})? _companionLastRequest;
+  final CompanionAiClient _companionAiClient = CompanionAiClient();
+
   @override
   void initState() {
     DynamicMaterialApp.addFullscreenListener(_setState);
@@ -205,6 +223,12 @@ class EditorState extends State<Editor> {
 
     if (widget.pdfPath != null) {
       await importPdfFromFilePath(widget.pdfPath!);
+    }
+
+    if (mounted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) CompanionTutorials.showIfUnseen(context);
+      });
     }
   }
 
@@ -562,6 +586,8 @@ class EditorState extends State<Editor> {
   static const changePageThreshold = 50.0;
 
   void onDrawStart(ScaleStartDetails details) {
+    // User is still writing — reset any pending 2-second "?" check.
+    _companionPauseTimer?.cancel();
     final page = coreInfo.pages[dragPageIndex!];
     final position = page.renderBox!.globalToLocal(details.focalPoint);
     history.canRedo = false;
@@ -779,6 +805,9 @@ class EditorState extends State<Editor> {
         createPage(newStroke.pageIndex);
         page.insertStroke(newStroke);
         history.recordChange(HistoricAdd(strokes: [newStroke], images: []));
+        if (currentTool is! Highlighter && currentTool is! LaserPointer) {
+          _scheduleCompanionCheck(newStroke.pageIndex, newStroke);
+        }
       } else if (currentTool is Eraser) {
         final erased = (currentTool as Eraser).onDragEnd();
         if (stylusButtonWasPressed || stows.disableEraserAfterUse.value) {
@@ -1643,6 +1672,13 @@ class EditorState extends State<Editor> {
       ),
     );
 
+    final Widget canvasWithCompanion = Stack(
+      children: [
+        canvas,
+        _buildCompanionStatusPill(),
+      ],
+    );
+
     final Widget body;
     if (isToolbarVertical) {
       final editorToolbarAlignment = stows.editorToolbarAlignment.value;
@@ -1657,7 +1693,7 @@ class EditorState extends State<Editor> {
                   child: SafeArea(
                     left: editorToolbarAlignment != .left,
                     right: editorToolbarAlignment != .right,
-                    child: canvas,
+                    child: canvasWithCompanion,
                   ),
                 ),
                 readonlyBanner,
@@ -1675,7 +1711,7 @@ class EditorState extends State<Editor> {
             child: SafeArea(
               top: editorToolbarAlignment != .up,
               bottom: editorToolbarAlignment != .down,
-              child: canvas,
+              child: canvasWithCompanion,
             ),
           ),
           toolbar,
@@ -2090,6 +2126,346 @@ class EditorState extends State<Editor> {
     return pages.length - 1;
   }
 
+  void _scheduleCompanionCheck(int pageIndex, Stroke stroke) {
+    final recent = _companionRecentStrokes.putIfAbsent(pageIndex, () => []);
+    recent.add(stroke);
+    if (recent.length > 10) recent.removeAt(0);
+
+    _companionPendingPageIndex = pageIndex;
+    _companionPauseTimer?.cancel();
+    _companionPauseTimer = Timer(_companionPauseDuration, () {
+      _runCompanionDetection();
+    });
+  }
+
+  Future<void> _runCompanionDetection() async {
+    if (!mounted || coreInfo.readOnly || _companionThinking) return;
+
+    await stows.companionEnabled.waitUntilRead();
+    if (!stows.companionEnabled.value) return;
+
+    final pageIndex = _companionPendingPageIndex;
+    if (pageIndex == null || pageIndex < 0 || pageIndex >= coreInfo.pages.length) {
+      return;
+    }
+
+    final page = coreInfo.pages[pageIndex];
+    final recent = (_companionRecentStrokes[pageIndex] ?? [])
+        .where((s) => page.strokes.contains(s))
+        .toList();
+    if (recent.length < 2) return;
+
+    final dotStroke = recent.last;
+    if (_companionHandledDots.contains(dotStroke)) return;
+
+    final match = QuestionMarkDetector.detectTrailingQuestionMark(
+      [for (final s in recent) s.rawOffsets],
+    );
+    if (match == null) return;
+
+    // A "?" was detected on-device! Check API configuration before sending anything.
+    _companionHandledDots.add(dotStroke);
+    _companionLastRequest = (
+      pageIndex: pageIndex,
+      questionRect: match.fullRect,
+      dotStroke: dotStroke,
+    );
+
+    await _answerCompanionQuestion(
+      pageIndex: pageIndex,
+      questionRect: match.fullRect,
+    );
+  }
+
+  Future<void> _answerCompanionQuestion({
+    required int pageIndex,
+    required Rect questionRect,
+  }) async {
+    if (!mounted || _companionThinking) return;
+
+    await Future.wait([
+      stows.companionProvider.waitUntilRead(),
+      stows.companionModel.waitUntilRead(),
+      stows.companionBaseUrl.waitUntilRead(),
+      stows.companionApiKey.waitUntilRead(),
+    ]);
+    if (!mounted) return;
+
+    final config = CompanionAiConfig(
+      enabled: stows.companionEnabled.value,
+      provider: CompanionProvider.fromId(stows.companionProvider.value),
+      model: stows.companionModel.value,
+      apiKey: stows.companionApiKey.value,
+      baseUrl: stows.companionBaseUrl.value,
+    );
+
+    if (!config.isConfigured) {
+      setState(() {
+        _companionErrorMessage =
+            'Add your Gemini API key in Settings → Companion AI.';
+      });
+      return;
+    }
+
+    setState(() {
+      _companionThinking = true;
+      _companionErrorMessage = null;
+    });
+
+    try {
+      final pngBytes = await _captureQuestionRegionPng(
+        pageIndex: pageIndex,
+        questionRect: questionRect,
+      );
+      if (pngBytes == null) {
+        throw const CompanionAiException(
+          'Could not capture the page area. Please tap Retry.',
+        );
+      }
+
+      final replyText = await _companionAiClient.askWithImage(
+        config: config,
+        imageBytes: pngBytes,
+      );
+      if (!mounted) return;
+
+      final page = coreInfo.pages[pageIndex];
+      final maxReplyWidth = (page.size.width * 0.78).clamp(260.0, 820.0);
+      final rendered = await AiReplyRenderer.render(
+        text: replyText,
+        maxLogicalWidth: maxReplyWidth,
+      );
+      if (!mounted) return;
+
+      final placement = ReplyPlacementPlanner.findPlacement(
+        currentPageIndex: pageIndex,
+        questionRect: questionRect,
+        replySize: rendered.logicalSize,
+        pageSizes: [for (final p in coreInfo.pages) p.size],
+        occupiedRectsByPage: [
+          for (final p in coreInfo.pages) _collectOccupiedRects(p),
+        ],
+      );
+
+      setState(() {
+        if (placement.needsNewPage) {
+          createPage(placement.pageIndex - 1);
+        }
+        final targetPage = coreInfo.pages[placement.pageIndex];
+        final replyImage = PngEditorImage(
+          id: coreInfo.nextImageId++,
+          assetCache: coreInfo.assetCache,
+          extension: '.png',
+          imageProvider: MemoryImage(rendered.pngBytes),
+          pageIndex: placement.pageIndex,
+          pageSize: targetPage.size,
+          invertible: true,
+          isAiReply: true,
+          newImage: false,
+          dstRect: placement.rect,
+          srcRect: Rect.fromLTWH(
+            0,
+            0,
+            rendered.pixelSize.width,
+            rendered.pixelSize.height,
+          ),
+          naturalSize: rendered.pixelSize,
+          onMoveImage: onMoveImage,
+          onDeleteImage: onDeleteImage,
+          onMiscChange: autosaveAfterDelay,
+        );
+        targetPage.images.add(replyImage);
+        history.recordChange(HistoricAdd(strokes: const [], images: [replyImage]));
+        _companionThinking = false;
+        _companionErrorMessage = null;
+        _companionLastRequest = null;
+      });
+      autosaveAfterDelay();
+    } on CompanionAiException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _companionThinking = false;
+        _companionErrorMessage = e.message;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _companionThinking = false;
+        _companionErrorMessage = config.sanitizeMessage(
+          'Could not get a reply. Your ink is safe. Tap Retry.',
+        );
+      });
+      log.warning('Companion AI error: ${config.sanitizeMessage(e.toString())}');
+    }
+  }
+
+  Future<Uint8List?> _captureQuestionRegionPng({
+    required int pageIndex,
+    required Rect questionRect,
+  }) async {
+    if (pageIndex < 0 || pageIndex >= coreInfo.pages.length) return null;
+    final page = coreInfo.pages[pageIndex];
+    const pixelRatio = 1.5;
+
+    final captureRect = ReplyPlacementPlanner.computeCaptureRect(
+      questionRect: questionRect,
+      pageSize: page.size,
+      occupiedRects: _collectOccupiedRects(page),
+    );
+
+    ui.Image? fullImage;
+    ui.Image? croppedImage;
+    try {
+      fullImage = await EditorExporter.screenshotPage(
+        coreInfo: coreInfo,
+        pageIndex: pageIndex,
+        rasterizeAllStrokes: true,
+        pixelRatio: pixelRatio,
+      );
+
+      final srcRect = Rect.fromLTRB(
+        captureRect.left * pixelRatio,
+        captureRect.top * pixelRatio,
+        captureRect.right * pixelRatio,
+        captureRect.bottom * pixelRatio,
+      );
+      final outW = (srcRect.width).ceil().clamp(1, fullImage.width);
+      final outH = (srcRect.height).ceil().clamp(1, fullImage.height);
+
+      final recorder = ui.PictureRecorder();
+      final canvas = ui.Canvas(recorder);
+      canvas.drawImageRect(
+        fullImage,
+        srcRect,
+        Rect.fromLTWH(0, 0, outW.toDouble(), outH.toDouble()),
+        Paint(),
+      );
+      final picture = recorder.endRecording();
+      croppedImage = await picture.toImage(outW, outH);
+      picture.dispose();
+
+      final byteData = await croppedImage.toByteData(
+        format: ui.ImageByteFormat.png,
+      );
+      return byteData?.buffer.asUint8List();
+    } finally {
+      croppedImage?.dispose();
+      fullImage?.dispose();
+    }
+  }
+
+  List<Rect> _collectOccupiedRects(EditorPage page) {
+    final rects = <Rect>[];
+    for (final stroke in page.strokes) {
+      if (stroke.isEmpty) continue;
+      rects.add(QuestionMarkDetector.boundingRect(stroke.rawOffsets));
+    }
+    for (final image in page.images) {
+      if (!image.dstRect.isEmpty) rects.add(image.dstRect);
+    }
+    if (!page.quill.controller.document.isEmpty()) {
+      final text = page.quill.controller.document.toPlainText();
+      final lines = text.split('\n').length;
+      final estHeight = (lines * coreInfo.lineHeight * 1.4).clamp(
+        coreInfo.lineHeight.toDouble(),
+        page.size.height,
+      );
+      rects.add(Rect.fromLTWH(0, 0, page.size.width, estHeight));
+    }
+    return rects;
+  }
+
+  Widget _buildCompanionStatusPill() {
+    if (!_companionThinking && _companionErrorMessage == null) {
+      return const SizedBox.shrink();
+    }
+
+    final colorScheme = Theme.of(context).colorScheme;
+    return Positioned(
+      top: 12,
+      right: 12,
+      child: Material(
+        elevation: 3,
+        borderRadius: BorderRadius.circular(24),
+        color: _companionThinking
+            ? colorScheme.primaryContainer
+            : colorScheme.errorContainer,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+          child: _companionThinking
+              ? Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: colorScheme.onPrimaryContainer,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Text(
+                      'Thinking…',
+                      style: TextStyle(
+                        color: colorScheme.onPrimaryContainer,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
+                )
+              : ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 340),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.wifi_off_rounded,
+                        size: 16,
+                        color: colorScheme.onErrorContainer,
+                      ),
+                      const SizedBox(width: 8),
+                      Flexible(
+                        child: Text(
+                          _companionErrorMessage ?? '',
+                          style: TextStyle(
+                            color: colorScheme.onErrorContainer,
+                            fontSize: 13,
+                          ),
+                        ),
+                      ),
+                      if (_companionLastRequest != null) ...[
+                        const SizedBox(width: 4),
+                        TextButton(
+                          onPressed: () {
+                            final req = _companionLastRequest!;
+                            _answerCompanionQuestion(
+                              pageIndex: req.pageIndex,
+                              questionRect: req.questionRect,
+                            );
+                          },
+                          child: const Text('Retry'),
+                        ),
+                      ],
+                      IconButton(
+                        visualDensity: VisualDensity.compact,
+                        tooltip: 'Dismiss',
+                        icon: Icon(
+                          Icons.close_rounded,
+                          size: 16,
+                          color: colorScheme.onErrorContainer,
+                        ),
+                        onPressed: () =>
+                            setState(() => _companionErrorMessage = null),
+                      ),
+                    ],
+                  ),
+                ),
+        ),
+      ),
+    );
+  }
+
   @override
   void dispose() {
     unawaited(_cleanUpAsync());
@@ -2099,6 +2475,8 @@ class EditorState extends State<Editor> {
     _delayedSaveTimer?.cancel();
     _watchServerTimer?.cancel();
     _lastSeenPointerCountTimer?.cancel();
+    _companionPauseTimer?.cancel();
+    _companionAiClient.dispose();
 
     _removeKeybindings();
 
